@@ -6,8 +6,8 @@
 #   2. https://github.com/.../releases/latest/download/latest.json  (fallback)
 #
 # The mirror is served by the shared front proxy `nginx_container` on the live
-# origin (DNS vkovalskii.com -> 212.113.120.198, ssh alias `srv-nginx-proxy-main`,
-# root) from a `location ^~ /copyosity/` alias into the certbot webroot
+# origin (ssh alias `srv-nginx-proxy-main`, host in your ~/.ssh/config)
+# from a `location ^~ /copyosity/` alias into the certbot webroot
 # (/srv/nginx/data/certbot/www/copyosity on the host). That block must stay
 # above `location /` in the vkovalskii.com server: without it the site answers
 # every path with its HTML page and HTTP 200, and tauri-plugin-updater aborts

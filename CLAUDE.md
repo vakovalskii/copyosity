@@ -70,7 +70,7 @@ Windows/Linux are inert stubs — do not ship them. "Notarization" is Apple-only
 **Updater delivery.** `tauri.conf.json → plugins.updater.endpoints` is tried in
 order: (1) `https://vkovalskii.com/copyosity/latest.json` (mirror, static, no
 redirects), (2) GitHub `releases/latest/download/latest.json` (fallback). The
-mirror origin is ssh `srv-nginx-proxy-main` (212.113.120.198, root): the shared
+mirror origin is ssh alias `srv-nginx-proxy-main` (host in your ~/.ssh/config): the shared
 front proxy `nginx_container` serves `location ^~ /copyosity/` from
 `/srv/nginx/data/certbot/www/copyosity` (config `/srv/nginx/nginx.conf`, always
 `nginx -t` before `nginx -s reload` — other sites share it).
