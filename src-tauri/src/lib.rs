@@ -27,7 +27,7 @@ mod tray_macos; // docs/architecture/macos-tray-menu.md §4–§5
 mod whisper;
 
 use db::Database;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -2205,24 +2205,59 @@ fn capture_selection(_pid: i32) -> SelectionResult {
     Ok(None)
 }
 
+/// Convert a `tao` macOS `cursor_position()` back into logical CoreGraphics screen points.
+///
+/// On macOS, `tao::util::cursor_position` scales logical `NSEvent.mouseLocation` by the
+/// **primary** monitor's scale factor, whereas `MonitorHandle::position`/`size` scale each
+/// monitor by **its own** scale factor and `monitor_from_point` takes logical `CGDisplayBounds`
+/// points directly. Dividing by `primary_scale` restores the shared logical coordinate space.
+#[cfg(any(target_os = "macos", test))]
+fn macos_cursor_to_logical(
+    cursor_physical: tauri::PhysicalPosition<f64>,
+    primary_scale: f64,
+) -> Option<tauri::LogicalPosition<f64>> {
+    if primary_scale.is_finite() && primary_scale > 0.0 {
+        Some(cursor_physical.to_logical::<f64>(primary_scale))
+    } else {
+        None
+    }
+}
+
 /// The monitor the user is currently working on — the one containing the mouse
 /// cursor. Falls back to the window's current monitor, then the primary monitor.
 fn active_monitor(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
-    if let Ok(pos) = window.app_handle().cursor_position() {
-        if let Ok(monitors) = window.available_monitors() {
-            for m in monitors {
-                let mp = m.position();
-                let ms = m.size();
-                let left = mp.x as f64;
-                let top = mp.y as f64;
-                let right = left + ms.width as f64;
-                let bottom = top + ms.height as f64;
-                if pos.x >= left && pos.x < right && pos.y >= top && pos.y < bottom {
-                    return Some(m);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(pos) = window.app_handle().cursor_position() {
+            if let Some(primary) = window.primary_monitor().ok().flatten() {
+                if let Some(logical) = macos_cursor_to_logical(pos, primary.scale_factor()) {
+                    if let Ok(Some(monitor)) = window.monitor_from_point(logical.x, logical.y) {
+                        return Some(monitor);
+                    }
                 }
             }
         }
     }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(pos) = window.app_handle().cursor_position() {
+            if let Ok(monitors) = window.available_monitors() {
+                for m in monitors {
+                    let mp = m.position();
+                    let ms = m.size();
+                    let left = mp.x as f64;
+                    let top = mp.y as f64;
+                    let right = left + ms.width as f64;
+                    let bottom = top + ms.height as f64;
+                    if pos.x >= left && pos.x < right && pos.y >= top && pos.y < bottom {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+
     window
         .current_monitor()
         .ok()
@@ -2252,11 +2287,97 @@ const OVERLAY_HEIGHT_PREFERRED_VERTICAL: f64 = 820.0;
 const OVERLAY_HEIGHT_MIN_VERTICAL: f64 = 520.0;
 
 static LAST_OVERLAY_HEIGHT_BITS: AtomicU64 = AtomicU64::new(0);
+/// Logical size `position_window_bottom` last applied on macOS (stored as `f64` bit patterns),
+/// used by `persist_main_window_user_resize` to recognize our own `Resized` events even when
+/// moving across displays with different scale factors.
+#[cfg(target_os = "macos")]
+static LAST_PROGRAMMATIC_LOGICAL_WIDTH_BITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static LAST_PROGRAMMATIC_LOGICAL_HEIGHT_BITS: AtomicU64 = AtomicU64::new(0);
 /// Physical size `position_window_bottom` last applied to the main window, used by
 /// `persist_main_window_user_resize` to tell an echoed `Resized` event (our own
 /// `set_size` call) apart from an actual user drag on the resize grip.
-static LAST_PROGRAMMATIC_WIDTH: AtomicU32 = AtomicU32::new(0);
-static LAST_PROGRAMMATIC_HEIGHT: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(target_os = "macos"))]
+static LAST_PROGRAMMATIC_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(not(target_os = "macos"))]
+static LAST_PROGRAMMATIC_HEIGHT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LogicalOverlayFrame {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_logical_overlay_frame(
+    work_position: tauri::PhysicalPosition<i32>,
+    work_size: tauri::PhysicalSize<u32>,
+    monitor_scale: f64,
+    vertical: bool,
+    preferred_width_logical: f64,
+    horizontal_height_logical: f64,
+) -> LogicalOverlayFrame {
+    let scale = if monitor_scale.is_finite() && monitor_scale > 0.0 {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let wa_pos = work_position.to_logical::<f64>(scale);
+    let wa_size = work_size.to_logical::<f64>(scale);
+    let pad = 28.0;
+
+    if vertical {
+        // Tall narrow panel docked to the right edge of the active screen.
+        let width = clamp_vertical_width(preferred_width_logical)
+            .min(wa_size.width)
+            .clamp(OVERLAY_WIDTH_MIN_VERTICAL, OVERLAY_WIDTH_MAX_VERTICAL);
+        let height = OVERLAY_HEIGHT_PREFERRED_VERTICAL
+            .min((wa_size.height - pad * 2.0).max(0.0))
+            .max(OVERLAY_HEIGHT_MIN_VERTICAL.min(wa_size.height));
+        let x = wa_pos.x + wa_size.width - width - pad;
+        let y = wa_pos.y + (wa_size.height - height) / 2.0;
+        LogicalOverlayFrame {
+            x,
+            y,
+            width,
+            height,
+        }
+    } else {
+        // Wide bar docked to the bottom-centre of the active screen.
+        let width = clamp_horizontal_width(preferred_width_logical)
+            .min(wa_size.width)
+            .max(OVERLAY_WIDTH_MIN);
+        let height = horizontal_height_logical;
+        let x = wa_pos.x + (wa_size.width - width) / 2.0;
+        let y = wa_pos.y + wa_size.height - height - pad;
+        LogicalOverlayFrame {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn matches_programmatic_logical_size(
+    actual_physical: tauri::PhysicalSize<u32>,
+    window_scale: f64,
+    expected_logical_width: f64,
+    expected_logical_height: f64,
+) -> bool {
+    let scale = if window_scale.is_finite() && window_scale > 0.0 {
+        window_scale
+    } else {
+        1.0
+    };
+    actual_physical.width == (expected_logical_width * scale).round() as u32
+        && actual_physical.height == (expected_logical_height * scale).round() as u32
+}
 
 pub(crate) fn remember_overlay_height(height: f64) {
     let clamped = height.clamp(OVERLAY_HEIGHT_MIN, OVERLAY_HEIGHT_MAX);
@@ -2290,6 +2411,7 @@ fn clamp_vertical_width(width: f64) -> f64 {
 
 /// Resolve the physical width to apply for the horizontal board, given the
 /// preferred logical width and the active monitor's physical work-area width.
+#[cfg(any(not(target_os = "macos"), test))]
 fn resolve_horizontal_win_width(preferred_logical: f64, scale: f64, work_area_width: u32) -> u32 {
     let min_width = (OVERLAY_WIDTH_MIN * scale) as u32;
     let preferred_width = (clamp_horizontal_width(preferred_logical) * scale) as u32;
@@ -2298,6 +2420,7 @@ fn resolve_horizontal_win_width(preferred_logical: f64, scale: f64, work_area_wi
 
 /// Resolve the physical width to apply for the vertical board, given the
 /// preferred logical width and the active monitor's physical work-area width.
+#[cfg(any(not(target_os = "macos"), test))]
 fn resolve_vertical_win_width(preferred_logical: f64, scale: f64, work_area_width: u32) -> u32 {
     let min_w = (OVERLAY_WIDTH_MIN_VERTICAL * scale) as u32;
     let max_w = (OVERLAY_WIDTH_MAX_VERTICAL * scale) as u32;
@@ -2362,14 +2485,35 @@ fn persist_main_window_user_resize(app: &tauri::AppHandle) {
     let Ok(size) = window.inner_size() else {
         return;
     };
-    if size.width == LAST_PROGRAMMATIC_WIDTH.load(Ordering::Relaxed)
-        && size.height == LAST_PROGRAMMATIC_HEIGHT.load(Ordering::Relaxed)
-    {
-        return;
-    }
-    let Ok(scale) = window.scale_factor() else {
-        return;
+
+    #[cfg(target_os = "macos")]
+    let scale = {
+        let Ok(scale) = window.scale_factor() else {
+            return;
+        };
+        let expected_w =
+            f64::from_bits(LAST_PROGRAMMATIC_LOGICAL_WIDTH_BITS.load(Ordering::Relaxed));
+        let expected_h =
+            f64::from_bits(LAST_PROGRAMMATIC_LOGICAL_HEIGHT_BITS.load(Ordering::Relaxed));
+        if matches_programmatic_logical_size(size, scale, expected_w, expected_h) {
+            return;
+        }
+        scale
     };
+
+    #[cfg(not(target_os = "macos"))]
+    let scale = {
+        if size.width == LAST_PROGRAMMATIC_WIDTH.load(Ordering::Relaxed)
+            && size.height == LAST_PROGRAMMATIC_HEIGHT.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let Ok(scale) = window.scale_factor() else {
+            return;
+        };
+        scale
+    };
+
     let logical_width = size.width as f64 / scale;
     let Some(db) = app.try_state::<Arc<db::Database>>() else {
         return;
@@ -2386,8 +2530,6 @@ fn persist_main_window_user_resize(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn position_window_bottom(window: &tauri::WebviewWindow, height_px: f64) {
-    use tauri::{PhysicalPosition, PhysicalSize};
-
     let vertical = window
         .app_handle()
         .try_state::<Arc<db::Database>>()
@@ -2400,50 +2542,85 @@ pub(crate) fn position_window_bottom(window: &tauri::WebviewWindow, height_px: f
     };
     let work_area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let pad = (28.0 * scale) as i32;
 
-    let (win_width, win_height, x, y) = if vertical {
-        // Tall narrow panel docked to the right edge of the active screen.
-        let min_h = (OVERLAY_HEIGHT_MIN_VERTICAL * scale) as u32;
-        let preferred_h = (OVERLAY_HEIGHT_PREFERRED_VERTICAL * scale) as u32;
-        let win_width = resolve_vertical_win_width(
-            overlay_vertical_width_from_db(window),
-            scale,
-            work_area.size.width,
-        );
-        let win_height = preferred_h
-            .min(work_area.size.height.saturating_sub(pad as u32 * 2))
-            .max(min_h.min(work_area.size.height));
-        let x = work_area.position.x + work_area.size.width as i32 - win_width as i32 - pad;
-        let y = work_area.position.y + ((work_area.size.height as i32 - win_height as i32) / 2);
-        (win_width, win_height, x, y)
-    } else {
-        // Wide bar docked to the bottom-centre of the active screen.
-        let win_width = resolve_horizontal_win_width(
-            overlay_horizontal_width_from_db(window),
-            scale,
-            work_area.size.width,
-        );
-        let win_height = (height_px * scale) as u32;
-        let x = work_area.position.x + ((work_area.size.width as i32 - win_width as i32) / 2);
-        let y = work_area.position.y + work_area.size.height as i32 - win_height as i32 - pad;
-        (win_width, win_height, x, y)
-    };
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::{LogicalPosition, LogicalSize};
 
-    // Record the size we're about to apply *before* calling `set_size`: on macOS,
-    // `setFrame` invokes the `windowDidResize` delegate (our `Resized` handler)
-    // synchronously, before `set_size` returns. Storing these first means that
-    // reentrant handler sees a matching size immediately and skips straight past
-    // the DB lookup, instead of doing a synchronous SQLite round-trip on every
-    // frame of a height-animation loop (`animateOverlayResize`), which caused
-    // visible animation jank.
-    LAST_PROGRAMMATIC_WIDTH.store(win_width, Ordering::Relaxed);
-    LAST_PROGRAMMATIC_HEIGHT.store(win_height, Ordering::Relaxed);
-    // Apply the target min/max constraints before resizing so the OS never clamps
-    // `set_size` against a stale limit left over from the previous call.
-    apply_overlay_size_limits(window, vertical, height_px);
-    let _ = window.set_size(PhysicalSize::new(win_width, win_height));
-    let _ = window.set_position(PhysicalPosition::new(x, y));
+        let preferred_width = if vertical {
+            overlay_vertical_width_from_db(window)
+        } else {
+            overlay_horizontal_width_from_db(window)
+        };
+        // On macOS, `tao` converts `PhysicalSize`/`PhysicalPosition` back to AppKit logical
+        // points using `window.scale_factor()` (the screen the window is *currently* on), not
+        // the target monitor's scale factor. Moving between mixed-DPI displays (e.g. 1x external
+        // -> 2x built-in Retina) with physical coords doubles or halves both size and position,
+        // throwing the overlay off-screen. Passing logical coords bypasses `window.scale_factor()`.
+        let frame = compute_macos_logical_overlay_frame(
+            work_area.position,
+            work_area.size,
+            scale,
+            vertical,
+            preferred_width,
+            height_px,
+        );
+
+        // Record the expected logical size *before* applying limits and resizing: on macOS,
+        // `apply_overlay_size_limits` can synchronously adjust the frame and `set_size`
+        // dispatches `setContentSize` on the main queue. Storing logical dimensions lets
+        // `persist_main_window_user_resize` skip the SQLite round-trip on either monitor scale.
+        LAST_PROGRAMMATIC_LOGICAL_WIDTH_BITS.store(frame.width.to_bits(), Ordering::Relaxed);
+        LAST_PROGRAMMATIC_LOGICAL_HEIGHT_BITS.store(frame.height.to_bits(), Ordering::Relaxed);
+        // Apply the target min/max constraints before resizing so the OS never clamps
+        // `set_size` against a stale limit left over from the previous call.
+        apply_overlay_size_limits(window, vertical, height_px);
+        let _ = window.set_size(LogicalSize::new(frame.width, frame.height));
+        let _ = window.set_position(LogicalPosition::new(frame.x, frame.y));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::{PhysicalPosition, PhysicalSize};
+
+        let pad = (28.0 * scale) as i32;
+
+        let (win_width, win_height, x, y) = if vertical {
+            // Tall narrow panel docked to the right edge of the active screen.
+            let min_h = (OVERLAY_HEIGHT_MIN_VERTICAL * scale) as u32;
+            let preferred_h = (OVERLAY_HEIGHT_PREFERRED_VERTICAL * scale) as u32;
+            let win_width = resolve_vertical_win_width(
+                overlay_vertical_width_from_db(window),
+                scale,
+                work_area.size.width,
+            );
+            let win_height = preferred_h
+                .min(work_area.size.height.saturating_sub(pad as u32 * 2))
+                .max(min_h.min(work_area.size.height));
+            let x = work_area.position.x + work_area.size.width as i32 - win_width as i32 - pad;
+            let y = work_area.position.y + ((work_area.size.height as i32 - win_height as i32) / 2);
+            (win_width, win_height, x, y)
+        } else {
+            // Wide bar docked to the bottom-centre of the active screen.
+            let win_width = resolve_horizontal_win_width(
+                overlay_horizontal_width_from_db(window),
+                scale,
+                work_area.size.width,
+            );
+            let win_height = (height_px * scale) as u32;
+            let x = work_area.position.x + ((work_area.size.width as i32 - win_width as i32) / 2);
+            let y = work_area.position.y + work_area.size.height as i32 - win_height as i32 - pad;
+            (win_width, win_height, x, y)
+        };
+
+        LAST_PROGRAMMATIC_WIDTH.store(win_width, Ordering::Relaxed);
+        LAST_PROGRAMMATIC_HEIGHT.store(win_height, Ordering::Relaxed);
+        // Apply the target min/max constraints before resizing so the OS never clamps
+        // `set_size` against a stale limit left over from the previous call.
+        apply_overlay_size_limits(window, vertical, height_px);
+        let _ = window.set_size(PhysicalSize::new(win_width, win_height));
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
 }
 
 #[cfg(test)]
@@ -2516,5 +2693,141 @@ mod overlay_width_tests {
         assert_eq!(resolve_vertical_win_width(5000.0, 1.0, 2560), 720);
         // A narrow work area wins over the preferred width but not below the minimum.
         assert_eq!(resolve_vertical_win_width(600.0, 1.0, 200), 360);
+    }
+}
+
+#[cfg(test)]
+mod multi_monitor_positioning_tests {
+    use super::*;
+    use tauri::{LogicalPosition, PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn macos_cursor_to_logical_unscales_by_primary_scale() {
+        // Primary 2x Retina left of 1x external QHD: cursor at logical (3500, 1300)
+        // is reported by tao::util::cursor_position as physical (7000, 2600).
+        assert_eq!(
+            macos_cursor_to_logical(PhysicalPosition::new(7000.0, 2600.0), 2.0),
+            Some(LogicalPosition::new(3500.0, 1300.0))
+        );
+        // Negative origin (monitor above or left of primary) is preserved.
+        assert_eq!(
+            macos_cursor_to_logical(PhysicalPosition::new(-1000.0, -400.0), 2.0),
+            Some(LogicalPosition::new(-500.0, -200.0))
+        );
+        // Invalid scale returns None so active_monitor falls back cleanly.
+        assert_eq!(
+            macos_cursor_to_logical(PhysicalPosition::new(100.0, 100.0), 0.0),
+            None
+        );
+        assert_eq!(
+            macos_cursor_to_logical(PhysicalPosition::new(100.0, 100.0), -1.0),
+            None
+        );
+        assert_eq!(
+            macos_cursor_to_logical(PhysicalPosition::new(100.0, 100.0), f64::NAN),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_overlay_frame_uses_logical_points_on_2x_retina_and_preserves_half_points() {
+        // Built-in Retina (2x): logical work area (0, 33, 1728x1084),
+        // physical work_area reported by Tauri = (0, 66, 3456x2168).
+        let frame = compute_macos_logical_overlay_frame(
+            PhysicalPosition::new(0, 66),
+            PhysicalSize::new(3456, 2168),
+            2.0,
+            false,
+            1280.0,
+            450.0,
+        );
+        // Must land in logical points inside 1728x1117, not physical (448, 1278, 2560x900).
+        assert_eq!(
+            frame,
+            LogicalOverlayFrame {
+                x: 224.0,
+                y: 639.0,
+                width: 1280.0,
+                height: 450.0,
+            }
+        );
+
+        // Fractional preferred widths (e.g. 1350.5 pt on Retina 2x) are preserved without truncation.
+        let fractional = compute_macos_logical_overlay_frame(
+            PhysicalPosition::new(0, 66),
+            PhysicalSize::new(3456, 2168),
+            2.0,
+            false,
+            1350.5,
+            450.0,
+        );
+        assert_eq!(fractional.width, 1350.5);
+        assert_eq!(fractional.x, 188.75);
+        assert_eq!(fractional.y, 639.0);
+    }
+
+    #[test]
+    fn macos_overlay_frame_uses_logical_points_on_1x_external_and_vertical_mode() {
+        // External QHD (1x): work area (1728, 0, 2560x1440).
+        let external = compute_macos_logical_overlay_frame(
+            PhysicalPosition::new(1728, 0),
+            PhysicalSize::new(2560, 1440),
+            1.0,
+            false,
+            1280.0,
+            450.0,
+        );
+        assert_eq!(
+            external,
+            LogicalOverlayFrame {
+                x: 2368.0,
+                y: 962.0,
+                width: 1280.0,
+                height: 450.0,
+            }
+        );
+
+        // Vertical board docked to right edge on 2x Retina.
+        let vertical_retina = compute_macos_logical_overlay_frame(
+            PhysicalPosition::new(0, 66),
+            PhysicalSize::new(3456, 2168),
+            2.0,
+            true,
+            360.0,
+            450.0,
+        );
+        assert_eq!(
+            vertical_retina,
+            LogicalOverlayFrame {
+                x: 1340.0,
+                y: 165.0,
+                width: 360.0,
+                height: 820.0,
+            }
+        );
+    }
+
+    #[test]
+    fn programmatic_logical_size_matches_across_monitor_scales() {
+        // Echoed Resized for 1350.5x450 matches on both 2x Retina and 1x external.
+        assert!(matches_programmatic_logical_size(
+            PhysicalSize::new(2701, 900),
+            2.0,
+            1350.5,
+            450.0
+        ));
+        assert!(matches_programmatic_logical_size(
+            PhysicalSize::new(1351, 450),
+            1.0,
+            1350.5,
+            450.0
+        ));
+        // A 0.5 pt user drag on Retina (2702 px) is NOT swallowed as programmatic.
+        assert!(!matches_programmatic_logical_size(
+            PhysicalSize::new(2702, 900),
+            2.0,
+            1350.5,
+            450.0
+        ));
     }
 }
