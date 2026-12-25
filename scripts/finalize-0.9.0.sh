@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-cd /Users/v.kovalskii/copyosity
+cd "$HOME/copyosity"
 
 IDENTITY="Developer ID Application: Valeriy Kovalsky (A933C2TJXU)"
 PROFILE="copyosity"
